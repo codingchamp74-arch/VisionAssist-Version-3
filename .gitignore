@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+.idea/
+*.log
+
+# downloaded models (fetched on first run, never committed)
+models/*.task
+models/*.part
+models/vosk-model*/
+models/*.zip
+
+# user config (auto-created on first run)
+data/visionassist_config.json
+
+# test images
+tests/imgs/*.jpg
+
+# web preview build output + deps
+dist/
+node_modules/
