@@ -1,0 +1,26 @@
+# VisionAssist v3 — Python 3.9 → 3.14 (Windows-first, macOS/Linux for UI+vision)
+#
+#   python -m pip install -r requirements.txt
+#   python main.py
+
+# ── Vision ─────────────────────────────────────────────────────────────
+opencv-contrib-python>=4.8   # webcam capture + drawing
+mediapipe>=1.0.0             # hand + face landmarks (Tasks API)
+numpy>=1.24
+Pillow>=9.0                  # frame display in the UI
+
+# ── Desktop UI ─────────────────────────────────────────────────────────
+customtkinter>=5.2           # modern dark widgets over tkinter (stdlib)
+
+# ── Voice (offline, optional) ──────────────────────────────────────────
+# Without these the Voice page explains what is missing; everything else works.
+vosk>=0.3.45                 # offline speech recognition (model ~40 MB, one-time)
+sounddevice>=0.4.6           # microphone capture
+
+# ── System control (Windows exact volume, optional) ────────────────────
+# Media keys / window chords use only ctypes (no package needed).
+pycaw>=20240207
+comtypes>=1.4
+
+# ── Tests ──────────────────────────────────────────────────────────────
+pytest>=7.0
