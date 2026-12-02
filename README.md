@@ -11,6 +11,7 @@ you registered. Camera frames and speech never leave your computer.
 double-click **`RUN.bat`**, or run:
 
 ```bash
+git clone https://github.com/codingchamp74-arch/VisionAssist
 python -m pip install -r requirements.txt
 python main.py
 ```
