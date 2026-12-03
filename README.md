@@ -63,19 +63,21 @@ Shortcuts never fire while you type in a box.
 - `config.py` — developer tuning (thresholds, frame size, timings, model URLs).
 - `models/` — downloaded models (gitignored).
 
-```
-main.py                 app shell, events, config saving, voice flow
-config.py               developer tuning constants
-src/vision_worker.py    camera + hand + face tracking on one thread
-src/brain.py            modes, profiles, preview mode, voice de-duplication
-src/os_actions.py       the only module that sends keys (allow-listed)
-src/face_gestures.py    expression scoring, calibration, hold gate
-src/voice_commands.py   phrase matching, fast partial matching
-src/voice_listener.py   offline speech thread, cached Vosk model
-src/app_config.py       defaults, merging, validation, export / import
-src/ui/                 Home · Bindings · Activity · Settings
-tests/                  pure logic, worker, GUI, real photos, real speech
-```
+## Project layout
+
+| File | Role |
+| --- | --- |
+| `main.py` | App shell, events, config saving, voice flow |
+| `config.py` | Developer tuning constants |
+| `src/vision_worker.py` | Camera + hand + face tracking on one thread |
+| `src/brain.py` | Modes, profiles, preview mode, voice de-duplication |
+| `src/os_actions.py` | The only module that sends keys (allow-listed) |
+| `src/face_gestures.py` | Expression scoring, calibration, hold gate |
+| `src/voice_commands.py` | Phrase matching, fast partial matching |
+| `src/voice_listener.py` | Offline speech thread, cached Vosk model |
+| `src/app_config.py` | Defaults, merging, validation, export / import |
+| `src/ui/` | Home · Bindings · Activity · Settings |
+| `tests/` | Pure logic, worker, GUI, real photos, real speech |
 
 ## Tests
 
