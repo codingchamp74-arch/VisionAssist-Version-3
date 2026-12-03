@@ -84,8 +84,21 @@ python -m pytest tests -v                  # Windows / macOS
 xvfb-run -a python -m pytest tests -v      # Linux (GUI tests need a display)
 ```
 
-The real-photo and real-speech tests run when the models are downloaded and
-skip otherwise.
+The real-photo and real-speech tests run only when the models are downloaded; they skip otherwise. A green run with skips means those tests did not execute.
+
+## Limitations
+
+- **Windows only** for sending keys and detecting the foreground app
+  (ctypes `SendInput`).
+- Gesture and expression accuracy depends on lighting and webcam quality.
+- Wink detection is relative to *your* left/right eye after calibration —
+  run **Calibrate neutral face** once.
+- Auto-profile switching uses the foreground executable name; it only works
+  for apps you have listed in Settings → Auto Profile.
+- Voice phrases match exactly by design, so you must say the full phrase
+  from the library.
+- **Not a safety device.** Do not rely on it for navigation, driving, or
+  emergencies — it is an input tool only.
 
 ## Privacy
 - Camera frames and face landmarks are processed **on this computer**.
