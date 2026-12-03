@@ -1,24 +1,29 @@
+# Python
 __pycache__/
 *.py[cod]
-.pytest_cache/
+*.egg-info/
 .venv/
 venv/
 env/
+
+# Editor / IDE (never commit personal settings)
+.vscode/
 .idea/
+*.swp
+
+# Project data: user config, logs, downloaded models
+data/
+models/
 *.log
 
-# downloaded models (fetched on first run, never committed)
-models/*.task
-models/*.part
-models/vosk-model*/
-models/*.zip
-
-# user config (auto-created on first run)
-data/visionassist_config.json
-
-# test images
-tests/imgs/*.jpg
-
-# web preview build output + deps
-dist/
+# Node leftovers (this is a Python project)
 node_modules/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Build output (PyInstaller)
+build/
+dist/
+*.spec
