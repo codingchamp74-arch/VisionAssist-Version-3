@@ -93,6 +93,22 @@ skip otherwise.
 - The camera and microphone start only when you turn them on.
 - Model downloads (7.5 MB + 40 MB) are the only network traffic, one time.
 
+## Changelog
+### v3.0 (current)
+- Facial expression control (winks, smile, open mouth, raised brows) with calibration
+- Offline voice commands (Vosk) with wake word and fast mode
+- Bindings UI for hands / face / voice
+- Activity log with CSV export
+- Preview mode (practice without sending keys)
+- Quick-action tiles, app/website launcher, import/export config
+
+### v2.0
+- 10 gestures, 5 profiles, window-management profile
+- ctypes key delivery, auto-profile switching, always-on-top overlay
+
+### v1.0
+- 5 gestures, media/presentation/launch profiles
+
 ## Troubleshooting
 
 | Problem | Fix |
