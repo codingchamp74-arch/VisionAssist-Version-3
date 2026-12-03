@@ -88,9 +88,10 @@ The real-photo and real-speech tests run when the models are downloaded and
 skip otherwise.
 
 ## Privacy
-
-Camera frames and face landmarks are processed on this computer. Speech uses an
-offline Vosk model. The camera and microphone start only when you turn them on.
+- Camera frames and face landmarks are processed **on this computer**.
+- Speech uses an **offline Vosk model** — no audio is uploaded.
+- The camera and microphone start only when you turn them on.
+- Model downloads (7.5 MB + 40 MB) are the only network traffic, one time.
 
 ## Troubleshooting
 
