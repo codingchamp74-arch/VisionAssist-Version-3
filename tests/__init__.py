@@ -1,1 +1,0 @@
-"""VisionAssist test package."""
