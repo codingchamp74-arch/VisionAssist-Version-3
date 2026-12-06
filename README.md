@@ -16,18 +16,28 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
-The window opens at once and the hand model (7.5 MB) downloads in the
-background. For voice, open **Bindings → Voice → Download model** (about 40 MB,
-once) or press **Start listening** and it downloads first. If the download is
-blocked, get `vosk-model-small-en-us-0.15.zip` from the official Vosk site and
-use **Import ZIP…**.
+The window opens immediately and downloads the MediaPipe hand model (~7.5 MB) in
+the background. For offline voice, open **Controls → Voice → Download model**
+(~40 MB, once) or press **Voice** on Workspace to download first. If your
+network blocks the download, fetch `vosk-model-small-en-us-0.15.zip` in a
+browser and click **Import ZIP…**.
 
-## Screens
+## Four focused screens
 
-- **Home** — camera, mode and profile, listening, the last action, and nine quick-action tiles.
-- **Bindings** — what each hand gesture, expression and phrase does. Tabs for Hands, Face and Voice.
-- **Activity** — every action with its source; filter, export to CSV, clear.
-- **Settings** — preview mode, auto profile switching, quick-action tiles, apps and websites, export / import / reset.
+- **1 · Workspace** — Live aspect-fit camera (survives maximize, minimize, and
+  resize), inline Input Dock (**Camera / Hands / Face / Voice**), workflow
+  picker (**Media · Slides · Windows · Apps · Sandbox**), live action & voice
+  readout, and **Active Cues** (with optional **Quick Pad** buttons on a second tab).
+- **2 · Controls** — Live camera preview right next to your calibration controls:
+  - **Hands**: `Strict` / `Balanced` / `Responsive` presets, stillness gate
+    (blocks waving), confidence/size/edge filtering, and per-gesture toggles.
+  - **Face**: 2.5s guided **Calibrate neutral face** (auto-skips accidental blinks
+    and pauses OS actions during scan), two-eye blink suppression, smile symmetry
+    check, mouth/smile pause while speaking, and 5 smoothed live meters.
+  - **Voice**: offline Vosk model installer, optional `Vision` wake word, safe
+    phrase tester, and editable phrase library.
+- **3 · Activity** — Filterable timeline of executed OS actions with CSV export.
+- **4 · Settings** — Clean sub-tabs for **General**, **Apps & Sites**, and **Quick Pad**.
 
 ## Inputs
 
@@ -47,15 +57,27 @@ you are still speaking; the wake word option requires “Vision …” first. Us
 
 ## Preview mode
 
-Settings → *Preview mode* (or `D`). Everything runs and appears in Activity, but
-nothing is sent to your computer. Home shows a banner while it is on. Use it to
-practise a new setup.
+Press **`D`** (or click **Safe Preview** in the sidebar) anytime to test real
+gestures and voice with zero OS keys sent.
+
+## False-trigger protection
+
+- **Hands:** filters low-confidence detections, distant hands, edge-cropped hands,
+  moving/waving hands, 1-frame pose blips, and adds a cross-gesture cooldown so
+  relaxing your hand never double-fires.
+- **Face:** EMA blendshape smoothing, longer blink-safe wink hold, 0.30s
+  suppression after both-eyes blinks, symmetric smile requirement, and automatic
+  mouth/smile pause while speaking into the microphone.
+- **Voice:** partial speech is caption-only; waits for the complete utterance
+  (~1s pause) and per-word confidence ≥ 0.80. Rejects unknown words (`[unk]`),
+  bare fragments (`up`, `down`, `open`), conflicting aliases, and negations
+  (`do not open chrome`, `no mute`).
 
 ## Shortcuts
 
-`1`–`4` screens · `C` `L` `P` control, launch, pause · `N` `B` profiles ·
-`S` camera · `V` listening · `D` preview · `Ctrl+,` settings · `F1` guide · `Q` quit.
-Shortcuts never fire while you type in a box.
+`1`–`4` screens · `S` camera · `V` voice · `P` pause all · `D` safe preview ·
+`N` / `B` next / previous workflow · `C` / `L` control / launcher · `Ctrl+,` settings ·
+`F1` guide · `Q` quit. Shortcuts never fire while typing.
 
 ## Files
 
@@ -83,8 +105,9 @@ Shortcuts never fire while you type in a box.
 
 ```bash
 python -m pytest tests -v                  # Windows / macOS
-xvfb-run -a python -m pytest tests -v      # Linux (GUI tests need a display)
+xvfb-run -a python -m pytest tests -v      # Linux
 ```
+
 
 The real-photo and real-speech tests run only when the models are downloaded; they skip otherwise. A green run with skips means those tests did not execute.
 
