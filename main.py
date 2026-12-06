@@ -1,18 +1,18 @@
 """
-VisionAssist v3 — hands, face and voice control for your real computer.
+VisionAssist v3 — Hands-Free Desktop Control (hands, face & offline voice).
 
     python -m pip install -r requirements.txt
     python main.py            (or double-click RUN.bat)
 
 Architecture
 ------------
-  VisionWorker  (thread)  camera → hand + face tracking → brain → OS   src/vision_worker.py
-  VoiceListener (thread)  microphone → offline Vosk → brain → OS       src/voice_listener.py
-  Tk main thread          4 pages, refreshed ~30 times a second        src/ui/
+  VisionWorker  (thread)  camera → calibrated hand + face tracking → brain → OS
+  VoiceListener (thread)  microphone → offline Vosk (complete phrases) → brain → OS
+  Tk main thread          4 calm pages refreshed ~30 Hz (change-only updates)
 
-Threads reach the UI through one event queue (``_post``) and the worker's
-latest-frame slot; the UI never blocks on them. Every input — gesture,
-expression, phrase or button — goes through ``brain.ProfileManager``.
+All inputs — gestures, facial expressions, spoken commands, and Quick Pad
+buttons — route through ``brain.ProfileManager`` to real OS targets. Nothing
+leaves your computer.
 """
 
 from __future__ import annotations
@@ -40,14 +40,26 @@ from src.ui.activity import ActivityPage
 from src.ui.bindings import BindingsPage
 from src.ui.home import HomePage
 from src.ui.settings import SettingsPage, open_folder
-from src.ui.style import AMBER, BG, CARD_HI, CORAL, CYAN, DIM, INK, LIME, MID, SIDEBAR, font, mix
-from src.ui.widgets import label, put
+from src.ui.style import (
+    AMBER, AMBER_HOVER, BG, CARD, CARD_HI, CORAL, CYAN, DIM, INK, LIME,
+    LINE, MID, SIDEBAR, font, mix,
+)
+from src.ui.widgets import label, pill, put
 from src.vision_worker import VisionWorker
 
-PAGES = (("home", "Home"), ("bindings", "Bindings"), ("activity", "Activity"), ("settings", "Settings"))
-PAGE_BY_LABEL = {text: key for key, text in PAGES}
+PAGES: tuple[tuple[str, str, str, str], ...] = (
+    ("home", "Workspace", "Live camera & cues", "◉"),
+    ("bindings", "Controls", "Calibrate & map", "⊹"),
+    ("activity", "Activity", "Action history", "≡"),
+    ("settings", "Settings", "Apps & preferences", "⚙"),
+)
+PAGE_HEADERS: dict[str, tuple[str, str]] = {
+    "home": ("Hands-Free Workspace", "Control media, presentations, windows & apps without touching keyboard or mouse."),
+    "bindings": ("Controls & Calibration", "Tune gesture steadiness, calibrate your neutral face, and customize voice phrases."),
+    "activity": ("Action Activity", "Audit every OS command triggered by hands, face, voice, or Quick Pad."),
+    "settings": ("Settings & Apps", "Manage Safe Preview mode, registered apps, Quick Pad tiles, and backups."),
+}
 MODES = ("CONTROL", "LAUNCH", "PAUSED")
-MODE_COLOURS = {"CONTROL": LIME, "LAUNCH": CYAN, "PAUSED": AMBER}
 TONE_COLOURS = {"ok": LIME, "warn": AMBER, "error": CORAL}
 _ids = itertools.count(1)
 
@@ -73,7 +85,7 @@ class VisionAssistApp(ctk.CTk):
         super().__init__(fg_color=BG)
         self.title(config.WINDOW_TITLE)
         self.geometry(config.WINDOW_SIZE)
-        self.minsize(1100, 700)
+        self.minsize(1080, 680)
         _enable_dpi()
         self._autostart = autostart
         self._startup_warnings: list[str] = []
@@ -85,12 +97,18 @@ class VisionAssistApp(ctk.CTk):
             "selected": False, "paused": False, "status_msg": "Ready",
         }
         self._events: queue.Queue = queue.Queue()
-        self.worker = VisionWorker(self.brain, self.app_state, lambda: self.cfg, self._post)
+        self._last_speech_at = float("-inf")
+        self.worker = VisionWorker(
+            self.brain, self.app_state, lambda: self.cfg, self._post,
+            is_speaking=self._is_user_speaking,
+        )
 
         self._listener: voice_listener.VoiceListener | None = None
+        self._voice_session = 0
+        self._listening_requested = False
+        self._voice_signature: tuple | None = None
         self._voice_set = voice_commands.VoiceCommandSet()
         self._build_voice_set()
-        self._instant_action: str | None = None
         self._caption = ""
         self._last_heard: dict[str, Any] | None = None
         self._model_ready = voice_listener.model_installed()
@@ -114,9 +132,14 @@ class VisionAssistApp(ctk.CTk):
         self._status_tone = "ok"
         self._save_job: str | None = None
         self._tick_job: str | None = None
+        self._repaint_job: str | None = None
         self._closed = False
         self._current = "home"
+        self._is_minimized = False
+        self._resume_camera_on_restore = False
+        self._last_win_state = "normal"
 
+        self._nav_items: dict[str, dict[str, Any]] = {}
         self._build_chrome()
         self._pages: dict[str, Any] = {
             "home": HomePage(self._content, self),
@@ -130,6 +153,7 @@ class VisionAssistApp(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Unmap>", self._on_unmap)
         self.bind("<Map>", self._on_map)
+        self.bind("<Configure>", self._on_window_configure)
         self.bind("<Control-comma>", lambda _e: self.show_page("settings"))
         self.bind("<F1>", lambda _e: self.show_guide())
         self.bind_all("<Key>", self._on_key)
@@ -144,7 +168,7 @@ class VisionAssistApp(ctk.CTk):
         self.after(150, self._boot)
 
     # ═══════════════════════════════════════════════════════════════════
-    # Setup
+    # Setup & Chrome
     # ═══════════════════════════════════════════════════════════════════
     def _load_config(self) -> dict[str, Any]:
         try:
@@ -159,52 +183,118 @@ class VisionAssistApp(ctk.CTk):
             return cfg
 
     def _build_chrome(self) -> None:
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
 
-        top = ctk.CTkFrame(self, fg_color=SIDEBAR, corner_radius=0, height=64)
-        top.grid(row=0, column=0, sticky="ew")
-        top.grid_propagate(False)
-        brand = ctk.CTkFrame(top, fg_color="transparent")
-        brand.pack(side="left", padx=18)
-        mark = tk.Canvas(brand, width=30, height=30, bg=SIDEBAR, highlightthickness=0)
+        # Left sidebar: clear identity, purpose, 4 destinations, master pause/preview
+        side = ctk.CTkFrame(self, fg_color=SIDEBAR, corner_radius=0, width=216,
+                            border_width=0)
+        side.grid(row=0, column=0, sticky="nsew")
+        side.grid_propagate(False)
+
+        # Hairline vertical separator on right edge of sidebar
+        tk.Frame(side, bg=LINE, width=1).pack(side="right", fill="y")
+
+        col = ctk.CTkFrame(side, fg_color="transparent")
+        col.pack(fill="both", expand=True, padx=14, pady=18)
+
+        # Brand + firm work purpose
+        brand = ctk.CTkFrame(col, fg_color="transparent")
+        brand.pack(fill="x", padx=4, pady=(2, 20))
+        mark = tk.Canvas(brand, width=32, height=32, bg=SIDEBAR, highlightthickness=0)
         mark.pack(side="left")
-        mark.create_oval(3, 3, 27, 27, outline=CYAN, width=2)
-        mark.create_oval(11, 11, 19, 19, fill=CYAN, outline="")
-        label(brand, "VISION ASSIST", color=INK, size=13, bold=True).pack(side="left", padx=10)
+        mark.create_oval(3, 3, 29, 29, outline=CYAN, width=2)
+        mark.create_oval(11, 11, 21, 21, fill=CYAN, outline="")
+        btext = ctk.CTkFrame(brand, fg_color="transparent")
+        btext.pack(side="left", padx=(10, 0))
+        label(btext, "VisionAssist", color=INK, size=14, bold=True).pack(anchor="w")
+        label(btext, "Hands-Free OS Control", color=DIM, size=9).pack(anchor="w")
 
-        self.nav = ctk.CTkSegmentedButton(
-            top, values=[text for _key, text in PAGES], command=self._on_nav, height=36,
-            font=font(11, bold=True), selected_color=mix(CYAN, CARD_HI, 0.42),
-            selected_hover_color=mix(CYAN, CARD_HI, 0.6), unselected_color=CARD_HI,
-            unselected_hover_color="#242b3d")
-        self.nav.pack(side="left", padx=24)
+        label(col, "NAVIGATION", color=DIM, size=8, bold=True, mono=True).pack(anchor="w", padx=6, pady=(0, 6))
 
-        chips = ctk.CTkFrame(top, fg_color="transparent")
-        chips.pack(side="right", padx=18)
-        self.chip_app = self._chip(chips, "—", MID)
-        self.chip_mode = self._chip(chips, "CONTROL", LIME)
-        self.chip_profile = self._chip(chips, "media", CYAN)
-        self.chip_preview = self._chip(chips, "", AMBER)
+        for index, (key, title, subtitle, icon) in enumerate(PAGES, start=1):
+            row = ctk.CTkFrame(col, fg_color="transparent", corner_radius=10, cursor="hand2")
+            row.pack(fill="x", pady=2)
+            indicator = ctk.CTkFrame(row, fg_color="transparent", width=3, height=28, corner_radius=2)
+            indicator.pack(side="left", padx=(4, 8), pady=8)
+            ico = label(row, icon, color=MID, size=13, bold=True, width=18, anchor="center")
+            ico.pack(side="left")
+            txt = ctk.CTkFrame(row, fg_color="transparent")
+            txt.pack(side="left", fill="x", expand=True, padx=(6, 2), pady=7)
+            t_lbl = label(txt, title, color=INK, size=11, bold=True)
+            t_lbl.pack(anchor="w")
+            s_lbl = label(txt, subtitle, color=DIM, size=8)
+            s_lbl.pack(anchor="w")
+            num = label(row, str(index), color=DIM, size=8, mono=True, width=14, anchor="center")
+            num.pack(side="right", padx=(0, 8))
 
-        self._content = ctk.CTkFrame(self, fg_color="transparent")
-        self._content.grid(row=1, column=0, sticky="nsew", padx=22, pady=(16, 8))
+            for widget in (row, indicator, ico, txt, t_lbl, s_lbl, num):
+                widget.bind("<Button-1>", lambda _e, k=key: self.show_page(k))
+            self._nav_items[key] = {"row": row, "bar": indicator, "ico": ico, "title": t_lbl, "sub": s_lbl}
+
+        # Bottom master controls card
+        bottom_card = ctk.CTkFrame(col, fg_color=CARD, border_color=LINE, border_width=1, corner_radius=12)
+        bottom_card.pack(side="bottom", fill="x", pady=(12, 0))
+        binn = ctk.CTkFrame(bottom_card, fg_color="transparent")
+        binn.pack(fill="x", padx=12, pady=12)
+
+        srow = ctk.CTkFrame(binn, fg_color="transparent")
+        srow.pack(fill="x", pady=(0, 8))
+        label(srow, "STATUS", color=DIM, size=8, bold=True, mono=True).pack(side="left")
+        self.side_status_pill = pill(srow, "ACTIVE", LIME)
+        self.side_status_pill.pack(side="right")
+
+        self.pause_btn = ctk.CTkButton(
+            binn, text="Pause all (P)", height=32, corner_radius=8,
+            fg_color=CARD_HI, hover_color="#26334c", text_color=INK,
+            font=font(10, bold=True), command=self._toggle_pause)
+        self.pause_btn.pack(fill="x", pady=(0, 6))
+
+        self.preview_btn = ctk.CTkButton(
+            binn, text="Safe Preview: Off", height=30, corner_radius=8,
+            fg_color="transparent", border_width=1, border_color=LINE,
+            hover_color=CARD_HI, text_color=MID, font=font(9, bold=True),
+            command=lambda: self.set_setting("preview_mode", not self.cfg["settings"].get("preview_mode", False)))
+        self.preview_btn.pack(fill="x")
+
+        foot = ctk.CTkFrame(col, fg_color="transparent")
+        foot.pack(side="bottom", fill="x", padx=6, pady=(10, 2))
+        label(foot, "Offline · Local", color=DIM, size=8, mono=True).pack(side="left")
+        guide_lbl = label(foot, "Guide (F1)", color=CYAN, size=8, mono=True, cursor="hand2")
+        guide_lbl.pack(side="right")
+        guide_lbl.bind("<Button-1>", lambda _e: self.show_guide())
+
+        # Right main column: clean contextual header + content + subtle status footer
+        main_col = ctk.CTkFrame(self, fg_color="transparent")
+        main_col.grid(row=0, column=1, sticky="nsew")
+        main_col.grid_columnconfigure(0, weight=1)
+        main_col.grid_rowconfigure(1, weight=1)
+
+        head = ctk.CTkFrame(main_col, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=22, pady=(16, 10))
+        titles = ctk.CTkFrame(head, fg_color="transparent")
+        titles.pack(side="left")
+        self.page_title = label(titles, "", color=INK, size=18, bold=True)
+        self.page_title.pack(anchor="w")
+        self.page_subtitle = label(titles, "", color=DIM, size=10)
+        self.page_subtitle.pack(anchor="w", pady=(1, 0))
+
+        self.chip_app = ctk.CTkLabel(head, text="", text_color=MID, fg_color=CARD,
+                                     corner_radius=8, height=24, font=font(9, mono=True))
+
+        self._content = ctk.CTkFrame(main_col, fg_color="transparent")
+        self._content.grid(row=1, column=0, sticky="nsew", padx=22, pady=(0, 8))
         self._content.grid_rowconfigure(0, weight=1)
         self._content.grid_columnconfigure(0, weight=1)
 
-        bottom = ctk.CTkFrame(self, fg_color=SIDEBAR, corner_radius=0, height=34)
+        bottom = ctk.CTkFrame(main_col, fg_color=SIDEBAR, corner_radius=0, height=30)
         bottom.grid(row=2, column=0, sticky="ew")
         bottom.grid_propagate(False)
-        self.status = label(bottom, "", color=MID, size=10, mono=True)
-        self.status.pack(side="left", padx=20)
-        label(bottom, "1–4 pages · S camera · V listen · D preview · Q quit", color=DIM, size=9,
-              mono=True).pack(side="right", padx=20)
-
-    def _chip(self, parent, text: str, colour: str) -> ctk.CTkLabel:
-        chip = ctk.CTkLabel(parent, text=f"  {text}  " if text else "", text_color=colour, fg_color=CARD_HI,
-                            corner_radius=10, height=26, font=font(10, bold=True, mono=True))
-        chip.pack(side="left", padx=4)
-        return chip
+        tk.Frame(bottom, bg=LINE, height=1).pack(side="top", fill="x")
+        self.status = label(bottom, "", color=DIM, size=9, mono=True)
+        self.status.pack(side="left", padx=22)
+        label(bottom, "S camera · V voice · P pause · D safe preview · Q quit",
+              color=DIM, size=8, mono=True).pack(side="right", padx=22)
 
     def _boot(self) -> None:
         if self._closed:
@@ -222,21 +312,43 @@ class VisionAssistApp(ctk.CTk):
     def config_version(self) -> int:
         return self._cfg_version
 
+    def _is_user_speaking(self) -> bool:
+        now = time.monotonic()
+        if self._listening_requested and self._listener is not None and self._listener.running:
+            if self._listener.level >= config.FACE_SPEECH_LEVEL:
+                self._last_speech_at = now
+                return True
+        return (now - self._last_speech_at) < 0.35
+
     # ═══════════════════════════════════════════════════════════════════
     # Navigation & keys
     # ═══════════════════════════════════════════════════════════════════
     def show_page(self, key: str) -> None:
+        if key not in self._pages:
+            return
         self._current = key
         page = self._pages[key]
         page.tkraise()
         if hasattr(page, "on_show"):
             page.on_show()
-        text = dict(PAGES)[key]
-        if self.nav.get() != text:
-            self.nav.set(text)
+        title, subtitle = PAGE_HEADERS[key]
+        put(self.page_title, text=title)
+        put(self.page_subtitle, text=subtitle)
+        for name, item in self._nav_items.items():
+            active = name == key
+            put(item["row"], fg_color=CARD_HI if active else "transparent")
+            put(item["bar"], fg_color=CYAN if active else "transparent")
+            put(item["ico"], color=CYAN if active else DIM)
+            put(item["title"], color=INK if active else MID)
+            put(item["sub"], color=MID if active else DIM)
+        self._frame_seq = -1
+        if key == "home":
+            self._pages["home"].preview.invalidate()
 
-    def _on_nav(self, text: str) -> None:
-        self.show_page(PAGE_BY_LABEL[text])
+    def open_calibration(self, tab: str = "Face") -> None:
+        self.show_page("bindings")
+        self._pages["bindings"].show_tab(tab)
+        self._frame_seq = -1
 
     def _typing(self) -> bool:
         try:
@@ -248,10 +360,10 @@ class VisionAssistApp(ctk.CTk):
     def _on_key(self, event: tk.Event) -> None:
         try:
             if event.widget.winfo_toplevel() is not self:
-                return  # dialogs and the mini panel handle their own keys
+                return
         except (AttributeError, tk.TclError):
             return
-        if self._typing() or event.state & 0x4:  # never while typing, never with Ctrl
+        if self._typing() or event.state & 0x4:
             return
         key = (event.keysym or "").lower()
         if key in ("1", "2", "3", "4"):
@@ -276,7 +388,94 @@ class VisionAssistApp(ctk.CTk):
             self._on_close()
 
     # ═══════════════════════════════════════════════════════════════════
-    # Thread events and the refresh loop
+    # Window minimize / restore / maximize preview recovery
+    # ═══════════════════════════════════════════════════════════════════
+    def _refresh_previews(self) -> None:
+        self._repaint_job = None
+        if self._closed or self._is_minimized:
+            return
+        try:
+            if self.state() == "iconic":
+                return
+        except tk.TclError:
+            return
+        self._frame_seq = -1
+        self._pages["home"].preview.invalidate(redraw_now=self._current == "home")
+        if self._current == "bindings":
+            active = self._pages["bindings"].active_preview()
+            if active is not None:
+                active.invalidate(redraw_now=True)
+        else:
+            self._pages["bindings"].invalidate_previews()
+
+    def _schedule_preview_recovery(self) -> None:
+        self._refresh_previews()
+        if self._repaint_job is not None:
+            try:
+                self.after_cancel(self._repaint_job)
+            except tk.TclError:
+                pass
+        try:
+            self._repaint_job = self.after(90, self._refresh_previews)
+        except tk.TclError:
+            self._repaint_job = None
+
+    def _on_unmap(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        try:
+            state = self.state()
+        except tk.TclError:
+            return
+        if state == "iconic":
+            self._is_minimized = True
+            self._last_win_state = "iconic"
+            if self.cfg["settings"].get("camera_on_minimize", True):
+                self._panel.show()
+            elif self.worker.running:
+                self._resume_camera_on_restore = True
+                self.worker.stop(wait=False)
+
+    def _on_map(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        self._is_minimized = False
+        try:
+            self._last_win_state = self.state()
+        except tk.TclError:
+            self._last_win_state = "normal"
+        self._panel.hide()
+        if self._resume_camera_on_restore:
+            self._resume_camera_on_restore = False
+            self.worker.start()
+        self._schedule_preview_recovery()
+
+    def _on_window_configure(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        try:
+            state = self.state()
+        except tk.TclError:
+            return
+        if state != self._last_win_state:
+            prev = self._last_win_state
+            self._last_win_state = state
+            if state != "iconic" and (prev == "iconic" or state == "zoomed" or prev == "zoomed"):
+                self._is_minimized = False
+                self._schedule_preview_recovery()
+
+    def _open_main(self) -> None:
+        self._panel.hide()
+        self._is_minimized = False
+        self.deiconify()
+        self.lift()
+        if self._resume_camera_on_restore:
+            self._resume_camera_on_restore = False
+            self.worker.start()
+        self._schedule_preview_recovery()
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Thread events & refresh loop
     # ═══════════════════════════════════════════════════════════════════
     def _post(self, kind: str, payload: Any) -> None:
         self._events.put((kind, payload))
@@ -294,10 +493,16 @@ class VisionAssistApp(ctk.CTk):
                     self.toast(str(payload), "error")
                 elif kind == "calibrated":
                     self._on_calibrated(payload)
-                elif kind == "voice_text":
-                    self._on_voice_text(*payload)
-                elif kind == "voice_status":
-                    self._on_voice_status(payload)
+                elif kind in ("voice_text", "voice_status", "voice_rejected"):
+                    session, *values = payload
+                    if self._closed or not self._listening_requested or session != self._voice_session:
+                        continue
+                    if kind == "voice_text":
+                        self._on_voice_text(*values)
+                    elif kind == "voice_rejected":
+                        self._on_voice_rejected(*values)
+                    else:
+                        self._on_voice_status(*values)
                 elif kind == "download":
                     if self._download is not None:
                         self._download = {"fraction": payload[0], "text": payload[1]}
@@ -312,8 +517,14 @@ class VisionAssistApp(ctk.CTk):
         try:
             self._drain()
             self._maybe_poll_foreground(time.monotonic())
+            if self._is_minimized:
+                return
             snap = self._snapshot()
-            if self._current == "home":
+            needs_frame = (
+                self._current == "home"
+                or (self._current == "bindings" and self._pages["bindings"].active_preview() is not None)
+            )
+            if needs_frame:
                 seq, frame = self.worker.frame_since(self._frame_seq)
                 if frame is not None:
                     self._frame_seq = seq
@@ -327,7 +538,7 @@ class VisionAssistApp(ctk.CTk):
                 self._tick_job = self.after(config.UI_REFRESH_MS, self._tick)
 
     def _snapshot(self) -> dict[str, Any]:
-        listening = self._listener is not None and self._listener.running
+        listening = self._listening_requested and self._listener is not None and self._listener.running
         return {
             "vision": self.worker.snapshot(),
             "frame": None,
@@ -353,17 +564,39 @@ class VisionAssistApp(ctk.CTk):
 
     def _chrome(self, snap: dict[str, Any]) -> None:
         mode = snap["mode"]
-        put(self.chip_mode, text=f"  {mode}  ", text_color=MODE_COLOURS.get(mode, MID))
-        put(self.chip_profile, text=f"  {snap['profile']}  ")
-        put(self.chip_app, text=f"  {(self._fg_exe or '—')[:22]}  ")
-        on = snap["preview"]
-        put(self.chip_preview, text="  PREVIEW  " if on else "", fg_color=mix(AMBER, CARD_HI, 0.3) if on else SIDEBAR)
+        preview = snap["preview"]
+        if mode == "PAUSED":
+            put(self.side_status_pill, text="  PAUSED  ", color=AMBER, fg_color=mix(AMBER, CARD, 0.16))
+            put(self.pause_btn, text="Resume (P)", fg_color=AMBER, hover_color=AMBER_HOVER, text_color="#1c1404")
+        elif preview:
+            put(self.side_status_pill, text="  PREVIEW  ", color=AMBER, fg_color=mix(AMBER, CARD, 0.16))
+            put(self.pause_btn, text="Pause all (P)", fg_color=CARD_HI, hover_color="#26334c", text_color=INK)
+        else:
+            put(self.side_status_pill, text="  ACTIVE  ", color=LIME, fg_color=mix(LIME, CARD, 0.16))
+            put(self.pause_btn, text="Pause all (P)", fg_color=CARD_HI, hover_color="#26334c", text_color=INK)
+
+        put(self.preview_btn,
+            text="Safe Preview: ON" if preview else "Safe Preview: Off",
+            color=AMBER if preview else MID,
+            border_color=mix(AMBER, LINE, 0.6) if preview else LINE,
+            fg_color=mix(AMBER, CARD, 0.12) if preview else "transparent")
+
+        # Show foreground app chip only when an actual app was detected
+        if self._fg_exe:
+            put(self.chip_app, text=f"  Target: {self._fg_exe[:22]}  ")
+            if not self.chip_app.winfo_manager():
+                self.chip_app.pack(side="right", pady=6)
+        elif self.chip_app.winfo_manager():
+            self.chip_app.pack_forget()
+
+        wf_title = app_config.WORKFLOW_META.get(
+            "launch" if mode == "LAUNCH" else snap["profile"], (snap["profile"].title(), ""))[0]
         if self._status_text and time.monotonic() < self._status_until:
             text, colour = self._status_text, TONE_COLOURS.get(self._status_tone, MID)
         else:
-            text = f"Ready · {mode.title()} mode · {snap['profile']} profile"
-            colour = DIM
-        put(self.status, text=text, text_color=colour)
+            state_lbl = "Paused" if mode == "PAUSED" else ("Safe Preview" if preview else "Ready")
+            text, colour = f"{state_lbl} · {wf_title}", DIM
+        put(self.status, text=text, color=colour)
 
     def _maybe_poll_foreground(self, now: float) -> None:
         if now - self._last_poll < config.AUTO_PROFILE_POLL_SEC:
@@ -377,7 +610,8 @@ class VisionAssistApp(ctk.CTk):
         if exe and self.brain.mode == AppMode.CONTROL:
             switched = self.brain.auto_select_profile(exe)
             if switched:
-                self.toast(f"Profile → {switched} (for {exe})", "ok")
+                title = app_config.WORKFLOW_META.get(switched, (switched, ""))[0]
+                self.toast(f"Workflow → {title} ({exe})", "ok")
 
     def toast(self, message: str, tone: str = "ok") -> None:
         self._status_text = message
@@ -420,6 +654,7 @@ class VisionAssistApp(ctk.CTk):
     # Camera, modes and profiles
     # ═══════════════════════════════════════════════════════════════════
     def toggle_camera(self) -> None:
+        self._resume_camera_on_restore = False
         if self.worker.running:
             self.worker.stop(wait=False)
             self.toast("Camera stopped", "ok")
@@ -430,7 +665,9 @@ class VisionAssistApp(ctk.CTk):
     def set_mode(self, mode: str) -> None:
         if mode in MODES:
             self.brain.set_mode(mode)
-            self.toast(f"{mode.title()} mode", "warn" if mode == "PAUSED" else "ok")
+            msg = {"CONTROL": "Control mode active", "LAUNCH": "App Launcher mode active",
+                   "PAUSED": "Paused — gestures and voice are ignored"}[mode]
+            self.toast(msg, "warn" if mode == "PAUSED" else "ok")
 
     def _toggle_pause(self) -> None:
         mode = self.brain.toggle_pause()
@@ -439,7 +676,8 @@ class VisionAssistApp(ctk.CTk):
 
     def set_profile(self, name: str) -> None:
         if self.brain.set_profile(name):
-            self.toast(f"Profile: {name}", "ok")
+            title = app_config.WORKFLOW_META.get(name, (name, ""))[0]
+            self.toast(f"Workflow: {title}", "ok")
 
     def _cycle_profile(self, step: int) -> None:
         names = self.brain.available_profiles()
@@ -457,20 +695,29 @@ class VisionAssistApp(ctk.CTk):
         actions = self.cfg["settings"].get("quick_actions", [])
         action = actions[index] if index < len(actions) else ""
         if not action:
-            self.toast("That tile is empty — choose an action in Settings.", "warn")
+            self.toast("That tile is empty — choose an action in Settings → Quick Pad.", "warn")
             return
-        self.trigger(action, "MANUAL", "Quick action")
+        self.trigger(action, "MANUAL", "Quick Pad")
 
     # ═══════════════════════════════════════════════════════════════════
-    # Voice
+    # Voice (complete-phrase safe pipeline)
     # ═══════════════════════════════════════════════════════════════════
-    def _build_voice_set(self) -> None:
+    def _build_voice_set(self) -> bool:
         voice = self.cfg.get("voice", {})
+        # Old saved "instant: true" preferences must never restore unsafe partial execution.
+        voice.pop("instant", None)
+        apps = self.cfg.get("registered_apps", [])
         self._voice_set = voice_commands.VoiceCommandSet(
-            voice.get("commands", []), wake_word=bool(voice.get("wake_word", False)))
+            voice.get("commands", []) + voice_commands.app_commands(apps),
+            wake_word=bool(voice.get("wake_word", False)))
+        signature = (self._voice_set.signature,
+                     tuple((app.get("name"), app.get("path_or_url"), app.get("enabled", True)) for app in apps))
+        changed = signature != self._voice_signature
+        self._voice_signature = signature
+        return changed
 
     def toggle_listen(self) -> None:
-        if self._listener is not None and self._listener.running:
+        if self._listening_requested and self._listener is not None and self._listener.running:
             self._stop_listening()
             return
         self._model_ready = voice_listener.model_installed()
@@ -487,41 +734,44 @@ class VisionAssistApp(ctk.CTk):
         self._start_listening()
 
     def _start_listening(self) -> None:
+        if self._listener is not None and self._listener.running:
+            self.toast("The previous microphone session is stopping. Try again in a moment.", "warn")
+            return
         self._build_voice_set()
-        self._instant_action = None
+        if not self._voice_set.phrases():
+            self.toast("Add a complete, unambiguous phrase in Controls → Voice first.", "warn")
+            return
+        self._voice_session += 1
+        session = self._voice_session
+        self._listening_requested = True
         self._listener = voice_listener.VoiceListener(
             self._voice_set.grammar_phrases(),
-            on_result=lambda text, final: self._post("voice_text", (text, final)),
-            on_status=lambda message: self._post("voice_status", message))
+            on_result=lambda text, final: self._post("voice_text", (session, text, final)),
+            on_status=lambda message: self._post("voice_status", (session, message)),
+            on_rejected=lambda text, reason: self._post("voice_rejected", (session, text, reason)))
         self._listener.start()
-        self.toast("Listening — say a command", "ok")
+        self.toast("Listening: say one complete command, then pause briefly.", "ok")
 
     def _stop_listening(self) -> None:
+        self._listening_requested = False
+        self._voice_session += 1  # Discard results already queued by the previous session.
         if self._listener is not None:
             self._listener.stop(timeout=1.0)
-        self._listener = None
+            if not self._listener.running:
+                self._listener = None
         self._caption = ""
-        self._instant_action = None
         self.toast("Listening stopped", "ok")
 
     def _on_voice_status(self, message: str) -> None:
+        if message == "Stopped":
+            self._listening_requested = False
         if message not in ("Listening", "Stopped"):
             self.toast(message, "error")
 
     def _on_voice_text(self, text: str, final: bool) -> None:
         self._caption = text
-        voice = self.cfg.get("voice", {})
         if not final:
-            # Fast mode: act on partial speech when the phrase can't be a longer command.
-            if voice.get("instant", True) and not voice.get("wake_word"):
-                match = self._voice_set.match_partial(text)
-                if match is not None and match.action != self._instant_action:
-                    self._instant_action = match.action
-                    self._last_heard = self._heard(text, "command", match.label)
-                    self._fire_voice(match, text)
-            return
-        handled = self._instant_action
-        self._instant_action = None
+            return  # Captions are provisional, never permission to control the OS.
         match = self._voice_set.match(text)
         if match is None:
             self._last_heard = self._heard(text, "none")
@@ -529,8 +779,12 @@ class VisionAssistApp(ctk.CTk):
             self._last_heard = self._heard(text, "wake")
         else:
             self._last_heard = self._heard(text, "command", match.label)
-            if match.action != handled:
-                self._fire_voice(match, text)
+            self._fire_voice(match, text)
+
+    def _on_voice_rejected(self, text: str, reason: str) -> None:
+        self._caption = text
+        self._last_heard = self._heard(text, "rejected", reason=reason)
+        self.toast(reason, "warn")
 
     def _fire_voice(self, match: voice_commands.VoiceMatch, heard: str) -> None:
         label_text, message = self.brain.handle_voice(match.action, self.app_state)
@@ -539,9 +793,10 @@ class VisionAssistApp(ctk.CTk):
         if message:
             self.toast(message, "ok" if label_text else "warn")
 
-    def _heard(self, text: str, outcome: str, label_text: str = "", *, test: bool = False) -> dict[str, Any]:
+    def _heard(self, text: str, outcome: str, label_text: str = "", *, test: bool = False,
+               reason: str = "") -> dict[str, Any]:
         return {"id": next(_ids), "text": text, "outcome": outcome, "label": label_text,
-                "preview": self.brain.preview, "test": test}
+                "preview": self.brain.preview, "test": test, "reason": reason}
 
     def test_phrase(self, text: str) -> None:
         """Show what a phrase would do. Runs nothing."""
@@ -596,11 +851,21 @@ class VisionAssistApp(ctk.CTk):
         self.cfg.setdefault("voice", {})[key] = value
         self._commit()
 
-    def add_voice_command(self, phrases: list[str], action: str) -> None:
+    def add_voice_command(self, phrases: list[str], action: str) -> bool:
+        normalized = [voice_commands.normalize(phrase) for phrase in phrases]
+        if any(not phrase or voice_commands.has_unknown(phrase) or phrase in voice_commands.UNSAFE_FRAGMENTS
+               for phrase in normalized):
+            self.toast('Use a complete phrase such as "volume up", not a fragment such as "up".', "warn")
+            return False
+        existing = {phrase: command.action for command in self._voice_set.commands for phrase in command.phrases}
+        if any(phrase in existing and existing[phrase] != action for phrase in normalized):
+            self.toast("That phrase already belongs to another action. Choose a unique phrase.", "warn")
+            return False
         self.cfg.setdefault("voice", {}).setdefault("commands", []).append(
             {"label": phrases[0].title(), "phrases": phrases, "action": action})
         self._commit()
         self.toast(f"Added “{phrases[0]}”", "ok")
+        return True
 
     def remove_voice_command(self, index: int) -> None:
         commands = self.cfg.get("voice", {}).get("commands", [])
@@ -610,8 +875,12 @@ class VisionAssistApp(ctk.CTk):
             self.toast(f"Removed “{removed.get('label', 'phrase')}”", "ok")
 
     # ═══════════════════════════════════════════════════════════════════
-    # Face calibration and bindings
+    # Hand & Face calibration and bindings
     # ═══════════════════════════════════════════════════════════════════
+    def set_hand_setting(self, key: str, value: Any, save_now: bool = False) -> None:
+        self.cfg.setdefault("hands", {})[key] = value
+        self._commit(soon=not save_now)
+
     def start_calibration(self) -> None:
         if not self.worker.running:
             self.toast("Start the camera first (press S).", "warn")
@@ -620,12 +889,12 @@ class VisionAssistApp(ctk.CTk):
             return
         if self.worker.request_calibration(config.FACE_CALIBRATION_SEC):
             self._calibrating = True
-            self.toast("Calibrating — keep a relaxed, neutral face for a moment.", "ok")
+            self.toast("Calibrating — keep a relaxed face for 2.5 seconds (actions paused).", "ok")
 
     def reset_calibration(self) -> None:
         self.cfg.setdefault("face", {})["baseline"] = {}
         self._commit()
-        self.toast("Calibration cleared", "ok")
+        self.toast("Face calibration cleared", "ok")
 
     def _on_calibrated(self, payload: dict[str, Any]) -> None:
         self._calibrating = False
@@ -634,7 +903,7 @@ class VisionAssistApp(ctk.CTk):
             return
         self.cfg.setdefault("face", {})["baseline"] = face_gestures.clean_baseline(payload.get("baseline"))
         self._commit()
-        self.toast("Neutral face saved — resting smiles and brows are now ignored.", "ok")
+        self.toast("Neutral face calibrated — resting smile, brows and blink levels saved.", "ok")
 
     def set_face_setting(self, key: str, value: Any, save_now: bool = False) -> None:
         self.cfg.setdefault("face", {})[key] = value
@@ -651,7 +920,7 @@ class VisionAssistApp(ctk.CTk):
         else:
             bindings.pop(gesture, None)
         self._commit()
-        self.toast(f"{face_gestures.FACE_LABELS[gesture]} → saved for {profile}", "ok")
+        self.toast(f"{face_gestures.FACE_LABELS[gesture]} updated for {profile}", "ok")
 
     def set_hand_binding(self, profile: str, gesture: str, action: str) -> None:
         bindings = self.cfg.setdefault("profiles", {}).setdefault(profile, {}).setdefault("gesture_actions", {})
@@ -660,7 +929,7 @@ class VisionAssistApp(ctk.CTk):
         else:
             bindings.pop(gesture, None)
         self._commit()
-        self.toast(f"{GESTURE_LABELS.get(gesture, gesture)} → saved for {profile}", "ok")
+        self.toast(f"{GESTURE_LABELS.get(gesture, gesture)} updated for {profile}", "ok")
 
     # ═══════════════════════════════════════════════════════════════════
     # Settings, quick actions and apps
@@ -669,8 +938,8 @@ class VisionAssistApp(ctk.CTk):
         self.cfg.setdefault("settings", {})[key] = value
         self._commit()
         if key == "preview_mode":
-            self.toast("Preview mode on — actions are simulated, nothing is sent."
-                       if value else "Preview mode off — actions are sent to your computer.",
+            self.toast("Safe Preview ON — actions are simulated, nothing is sent."
+                       if value else "Safe Preview OFF — actions now control your computer.",
                        "warn" if value else "ok")
         elif key == "always_on_top":
             self.attributes("-topmost", bool(value))
@@ -689,7 +958,7 @@ class VisionAssistApp(ctk.CTk):
             self.toast(str(exc), "error")
             return False
         self._commit()
-        self.toast(f"Added “{name.strip()}”", "ok")
+        self.toast(f"Added “{name.strip()}” (voice: “open {name.strip().lower()}”)", "ok")
         return True
 
     def remove_app(self, name: str) -> None:
@@ -738,7 +1007,10 @@ class VisionAssistApp(ctk.CTk):
     def _commit(self, soon: bool = False) -> None:
         """Apply a change now; write it to disk now, or shortly after a burst of slider moves."""
         self.brain.reload_config(self.cfg)
-        self._build_voice_set()
+        voice_changed = self._build_voice_set()
+        if voice_changed and self._listening_requested:
+            self._stop_listening()
+            self._start_listening()
         self._cfg_version += 1
         if soon:
             if self._save_job is not None:
@@ -764,13 +1036,17 @@ class VisionAssistApp(ctk.CTk):
             f"  {face_gestures.FACE_LABELS[g]:<13} {face_gestures.FACE_CUES[g]}"
             for g in face_gestures.FACE_GESTURES)
         messagebox.showinfo(
-            "Guide",
-            "Hands — hold a pose until its ring fills: open palm, fist, thumbs up / down, "
-            "pointing, peace, three / four fingers, horns, call me.\n\n"
-            "Face — hold an expression briefly:\n" + face_lines + "\n"
-            "Calibrate neutral face once (Bindings → Face) to ignore a resting smile or brows.\n\n"
-            "Voice — turn on listening (V), then say a phrase from the library. Fast mode acts "
-            "while you speak. Preview mode (D) simulates everything so you can test safely.",
+            "VisionAssist Guide",
+            "Purpose: Hands-free desktop control for media, presentations, windows, and apps.\n"
+            "Everything runs offline on your own device.\n\n"
+            "1. Pick a workflow on Workspace (Media, Slides, Windows, Apps, Sandbox).\n"
+            "2. Hands — hold a steady pose inside the frame until the bar fills.\n"
+            "   Use Controls → Hands to pick Strict / Balanced / Responsive.\n"
+            "3. Face — run Calibrate neutral face once under Controls → Face.\n"
+            "   Normal two-eye blinks and talking are filtered automatically:\n" + face_lines + "\n"
+            "4. Voice — turn on Voice (V), say one complete phrase, then pause ~1s.\n"
+            "   Add apps (e.g. Chrome) in Settings → Apps & Sites to say 'open chrome'.\n"
+            "5. Press D anytime for Safe Preview (test without sending OS keys).",
             parent=self)
 
     def _panel_state(self) -> dict[str, Any]:
@@ -785,24 +1061,16 @@ class VisionAssistApp(ctk.CTk):
             "hold_progress": max(vision["hand_progress"], vision["face_progress"]),
         }
 
-    def _on_unmap(self, _event) -> None:
-        if self.state() == "iconic" and self.cfg["settings"].get("camera_on_minimize", True):
-            self._panel.show()
-
-    def _on_map(self, _event) -> None:
-        self._panel.hide()
-
-    def _open_main(self) -> None:
-        self._panel.hide()
-        self.deiconify()
-        self.lift()
-
     def _on_close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        if self._tick_job is not None:
-            self.after_cancel(self._tick_job)
+        for job in (self._tick_job, self._repaint_job):
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
         if self._save_job is not None:
             self.flush_config()
         self.worker.stop(wait=True, timeout=1.5)
